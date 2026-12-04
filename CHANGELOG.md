@@ -6,6 +6,17 @@
 
 - Preserve dependency-addition and removal findings when replay input contains a null unused source side.
 
+## [0.6.0](https://github.com/rvagg/depsound-action/compare/v0.5.1...v0.6.0) (2026-12-04)
+
+
+### ⚠ BREAKING CHANGES
+
+* run review from workflow_run instead of pull_request_target ([#13](https://github.com/rvagg/depsound-action/issues/13))
+
+### Features
+
+* run review from workflow_run instead of pull_request_target ([#13](https://github.com/rvagg/depsound-action/issues/13)) ([f5cc420](https://github.com/rvagg/depsound-action/commit/f5cc4204a6cadc54753599a6db77f6f0629ffa97))
+
 ## [0.5.1](https://github.com/rvagg/depsound-action/compare/v0.5.0...v0.5.1) (2026-11-27)
 
 
