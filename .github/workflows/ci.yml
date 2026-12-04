@@ -38,7 +38,7 @@ jobs:
           persist-credentials: false
 
       - name: Check Node syntax
-        run: node --check post/post.cjs && node --check post/post.test.cjs
+        run: node --check post/post.cjs && node --check post/identity.cjs && node --check post/post.test.cjs
 
       - name: Test poster
         run: node --test post/post.test.cjs

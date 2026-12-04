@@ -13,7 +13,7 @@ function fixture(files = {}) {
   return dir;
 }
 
-function client({ comments = [], head = 'head', failCheck = false, failComment = false } = {}) {
+function client({ comments = [], head = 'head', pulls = [], failCheck = false, failComment = false } = {}) {
   const calls = [];
   const github = {
     rest: {
@@ -22,32 +22,42 @@ function client({ comments = [], head = 'head', failCheck = false, failComment =
         create: async options => { calls.push(['createCheck', options]); },
         update: async options => { calls.push(['updateCheck', options]); },
       },
-      pulls: { get: async options => { calls.push(['getPull', options]); return { data: { head: { sha: head } } }; } },
+      pulls: {
+        get: async options => { calls.push(['getPull', options]); return { data: { head: { sha: head } } }; },
+        list: async options => { calls.push(['listPulls', options]); return { data: pulls }; },
+      },
       issues: {
         listComments: async options => { calls.push(['listComments', options]); return { data: comments }; },
         createComment: async options => { calls.push(['createComment', options]); if (failComment) throw Error('comment offline'); },
         updateComment: async options => { calls.push(['updateComment', options]); if (failComment) throw Error('comment offline'); },
       },
     },
-    paginate: async (method, options) => { await method(options); return comments; },
+    paginate: async (method, options) => (await method(options)).data,
   };
   return { github, calls };
 }
 
-function runtime(github) {
+function runtime(github, payload = { pull_request: { number: 4, head: { sha: 'head' } } }) {
   const warnings = [];
   const failures = [];
+  const notices = [];
   return {
     github,
-    context: {
-      repo: { owner: 'o', repo: 'r' }, serverUrl: 'https://github.test', runId: 7,
-      payload: { pull_request: { number: 4, head: { sha: 'head' } } },
-    },
-    core: { warning: warning => warnings.push(warning), setFailed: failure => failures.push(failure) },
+    context: { repo: { owner: 'o', repo: 'r' }, serverUrl: 'https://github.test', runId: 7, payload },
+    core: { warning: warning => warnings.push(warning), setFailed: failure => failures.push(failure), notice: notice => notices.push(notice) },
     warnings,
     failures,
+    notices,
   };
 }
+
+const workflowRun = (extra = {}) => ({
+  workflow_run: {
+    event: 'pull_request', head_sha: 'head', head_branch: 'dependabot/npm/x',
+    head_repository: { id: 9, owner: { login: 'fork' } }, ...extra,
+  },
+});
+const openPull = (extra = {}) => ({ number: 4, head: { sha: 'head', repo: { id: 9 } }, base: { sha: 'base' }, ...extra });
 
 const complete = (extra = {}) => ({ state: 'complete', headSha: 'head', version: 'v0.37.0', title: 'depsound: flagged for review', ...extra });
 const bulk = (extra = {}) => ({ schema: 1, toolVersion: '0.37.0', mode: 'bulk', items: [{ ecosystem: 'npm', name: 'x', to: '1.0.0' }], ...extra });
@@ -241,4 +251,65 @@ test('only a bot marked comment is adopted', async () => {
   await postReport({ ...runtime(mock.github), fs, reportDir: dir });
   const update = mock.calls.find(([kind]) => kind === 'updateComment');
   assert.equal(update[1].comment_id, 2);
+});
+
+test('workflow_run resolves the PR by head label and posts on the triggering head', async () => {
+  const dir = fixture({ 'meta.json': JSON.stringify(complete()), 'comment.md': 'body\n<!-- depsound -->' });
+  const mock = client({ pulls: [openPull({ number: 3, head: { sha: 'older', repo: { id: 9 } } }), openPull()] });
+  const run = runtime(mock.github, workflowRun());
+  await postReport({ ...run, fs, reportDir: dir });
+  assert.equal(mock.calls.find(([kind]) => kind === 'listPulls')[1].head, 'fork:dependabot/npm/x');
+  assert.equal(mock.calls.find(([kind]) => kind === 'createCheck')[1].head_sha, 'head');
+  assert.equal(mock.calls.find(([kind]) => kind === 'createComment')[1].issue_number, 4);
+  assert.deepEqual(run.failures, []);
+});
+
+test('workflow_run without an open PR at the triggering head writes nothing', async () => {
+  const cases = [
+    [workflowRun(), []],
+    [workflowRun(), [openPull({ head: { sha: 'newer', repo: { id: 9 } } })]],
+    [workflowRun(), [openPull({ head: { sha: 'head', repo: { id: 10 } } })]],
+    [workflowRun({ event: 'push' }), [openPull()]],
+    [workflowRun({ head_repository: null }), [openPull()]],
+    [{}, [openPull()]],
+  ];
+  for (const [payload, pulls] of cases) {
+    const dir = fixture({ 'meta.json': JSON.stringify(complete()), 'comment.md': 'body' });
+    const mock = client({ pulls });
+    const run = runtime(mock.github, payload);
+    await postReport({ ...run, fs, reportDir: dir });
+    assert.equal(mock.calls.some(([kind]) => /Check|Comment/.test(kind)), false);
+    assert.equal(run.notices.length, 1);
+    assert.deepEqual(run.failures, []);
+  }
+});
+
+test('workflow_run PR lookup failure fails the job without writing', async () => {
+  const dir = fixture({ 'meta.json': JSON.stringify(complete()), 'comment.md': 'body' });
+  const mock = client();
+  mock.github.rest.pulls.list = async () => { throw Error('api offline'); };
+  const run = runtime(mock.github, workflowRun());
+  await postReport({ ...run, fs, reportDir: dir });
+  assert.equal(mock.calls.some(([kind]) => /Check|Comment/.test(kind)), false);
+  assert.match(run.failures[0], /lookup failed/);
+});
+
+test('workflow_run with several open PRs at one head marks each incomplete', async () => {
+  const dir = fixture({ 'meta.json': JSON.stringify(complete()), 'comment.md': 'body' });
+  const mock = client({ pulls: [openPull({ number: 4 }), openPull({ number: 5 })] });
+  const run = runtime(mock.github, workflowRun());
+  await postReport({ ...run, fs, reportDir: dir });
+  assert.equal(mock.calls.find(([kind]) => kind === 'createCheck')[1].output.title, 'depsound: analysis incomplete');
+  const comments = mock.calls.filter(([kind]) => kind === 'createComment').map(([, options]) => options);
+  assert.deepEqual(comments.map(options => options.issue_number), [4, 5]);
+  assert.match(comments[0].body, /#4, #5 share this head commit/);
+  assert.doesNotMatch(comments[0].body, /body/);
+  assert.deepEqual(run.failures, []);
+});
+
+test('an incomplete envelope with no head reports the stopped review', async () => {
+  const dir = fixture({ 'meta.json': JSON.stringify({ state: 'incomplete', headSha: '' }) });
+  const mock = client();
+  await postReport({ ...runtime(mock.github), fs, reportDir: dir });
+  assert.match(mock.calls.find(([kind]) => kind === 'createComment')[1].body, /stopped before the analysis finished/);
 });
