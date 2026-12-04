@@ -1,6 +1,7 @@
 'use strict';
 
 const path = require('path');
+const { resolvePull } = require('./identity.cjs');
 
 const marker = '<!-- depsound -->';
 const maxBytes = 60000;
@@ -113,15 +114,64 @@ async function writeCheck(github, owner, repo, head, title) {
   else await github.rest.checks.create(params);
 }
 
+// Upsert the sticky comment, adopting only a Bot-authored one with both
+// markers. A no-change report edits an existing comment but never creates one.
+async function upsertComment({ github, owner, repo, pr, head, body, create, core }) {
+  const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr, per_page: 100 });
+  const existing = comments.find(comment => comment.body && comment.body.includes(marker) && comment.body.includes('<!-- depsound-title:') && comment.user && comment.user.type === 'Bot');
+  if (!existing && !create) return;
+  // Check after pagination, immediately before the shared comment write.
+  const current = await github.rest.pulls.get({ owner, repo, pull_number: pr });
+  if (!current.data.head || current.data.head.sha !== head) {
+    core.warning(`depsound comment on #${pr} skipped because this report is for an older PR head.`);
+  } else if (existing) {
+    await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body });
+  } else {
+    await github.rest.issues.createComment({ owner, repo, issue_number: pr, body });
+  }
+}
+
+// Several open PRs share one head and may compare against different bases, so
+// no single report describes them all. Mark each incomplete rather than pick one.
+async function postShared({ github, context, core, owner, repo, shared, head }) {
+  const title = 'depsound: analysis incomplete';
+  const artifact = `${context.serverUrl}/${owner}/${repo}/actions/runs/${context.runId}`;
+  const body = `${titleMarker(title)}\n\n${incompleteBody(`Open pull requests ${shared.map(n => `#${n}`).join(', ')} share this head commit, so depsound cannot tell which base to compare against.`)}\n<sub><a href="https://github.com/rvagg/depsound">depsound</a> · <a href="${artifact}">run logs</a></sub>\n${marker}`;
+  const failures = [];
+  try {
+    await writeCheck(github, owner, repo, head, title);
+  } catch (error) {
+    failures.push(`check: ${error.message}`);
+  }
+  for (const pr of shared) {
+    try {
+      await upsertComment({ github, owner, repo, pr, head, body, create: true, core });
+    } catch (error) {
+      failures.push(`comment #${pr}: ${error.message}`);
+    }
+  }
+  if (failures.length) core.setFailed(`depsound post incomplete after retries (${failures.join('; ')}); re-run this job to retry.`);
+}
+
 async function postReport({ fs, github, context, core, reportDir = 'report' }) {
   const { owner, repo } = context.repo;
-  const pull = context.payload.pull_request;
-  if (!pull) {
-    core.setFailed('depsound post incomplete: workflow_run posting is unsupported without a trusted pull request identity.');
+  let pull;
+  try {
+    pull = await resolvePull({ github, context });
+  } catch (error) {
+    core.setFailed(`depsound post incomplete: pull request lookup failed (${error.message}); re-run this job to retry.`);
+    return;
+  }
+  if (pull.skip) {
+    core.notice(`depsound post skipped: ${pull.skip}.`);
+    return;
+  }
+  if (pull.shared) {
+    await postShared({ github, context, core, owner, repo, shared: pull.shared, head: pull.headSha });
     return;
   }
   const pr = pull.number;
-  const head = pull.head && pull.head.sha;
+  const head = pull.headSha;
   if (!pr || !head) {
     core.setFailed('depsound post incomplete: trusted pull request identity is missing.');
     return;
@@ -134,7 +184,8 @@ async function postReport({ fs, github, context, core, reportDir = 'report' }) {
     meta = readJSON(fs, path.join(reportDir, 'meta.json'));
     if (!meta || typeof meta !== 'object' || !['no-changes', 'complete', 'incomplete'].includes(meta.state)) throw new Error('invalid state');
     state = meta.state;
-    if (meta.headSha !== head) {
+    if (state === 'incomplete') reason = 'The review job stopped before the analysis finished.';
+    if (meta.headSha && meta.headSha !== head) {
       state = 'incomplete';
       reason = 'The saved report describes a different pull request head.';
     }
@@ -194,19 +245,7 @@ async function postReport({ fs, github, context, core, reportDir = 'report' }) {
     core.warning(`depsound check write failed: ${error.message}`);
   }
   try {
-    const comments = await github.paginate(github.rest.issues.listComments, { owner, repo, issue_number: pr, per_page: 100 });
-    const existing = comments.find(comment => comment.body && comment.body.includes(marker) && comment.body.includes('<!-- depsound-title:') && comment.user && comment.user.type === 'Bot');
-    if (existing || !noChanges) {
-      // Check after pagination, immediately before the shared comment write.
-      const current = await github.rest.pulls.get({ owner, repo, pull_number: pr });
-      if (!current.data.head || current.data.head.sha !== head) {
-        core.warning('depsound comment skipped because this report is for an older PR head.');
-      } else if (existing) {
-        await github.rest.issues.updateComment({ owner, repo, comment_id: existing.id, body: finalBody });
-      } else {
-        await github.rest.issues.createComment({ owner, repo, issue_number: pr, body: finalBody });
-      }
-    }
+    await upsertComment({ github, owner, repo, pr, head, body: finalBody, create: !noChanges, core });
   } catch (error) {
     failures.push(`comment: ${error.message}`);
     core.warning(`depsound comment write failed: ${error.message}`);

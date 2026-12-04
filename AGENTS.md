@@ -42,21 +42,21 @@ Everything else follows from it. Judge every change against these, in order:
    and then against its sigstore build-provenance attestation (the real
    anchor), or against a caller-supplied sha256. Every `uses:` pins a full
    commit sha. Nothing executed on the runner comes from the PR.
-5. **Thin plumbing.** The two files a consumer copies are a trigger, minimal
-   permissions and one `uses:` each. All logic lives here, so new behaviour
+5. **Thin plumbing.** The two files a consumer copies are triggers, minimal
+   permissions and one `uses:` per job. All logic lives here, so new behaviour
    reaches consumers by Dependabot bumping a sha, never by editing their
    workflow. A new permission scope or trigger is the one thing that forces
    an edit, and is a major version.
 
 ## Who depends on depsound-action
 
-Repositories that copied `examples/depsound.yml` and let Dependabot bump the
-two `uses:` shas. depsound itself dogfoods it in its own
-`.github/workflows/depsound.yml`, as does this repository. Consumers see the
-comment, the check and the artifact; the compatibility surface is:
+Repositories that copied `examples/depsound-trigger.yml` and
+`examples/depsound.yml` and let Dependabot bump the two `uses:` shas. This
+repository and depsound itself dogfood it. Consumers see the comment, the check
+and the artifact; the compatibility surface is:
 
-- the workflow shape in `examples/depsound.yml` (trigger, two jobs, their
-  permissions);
+- the workflow shape in the two example files (the trigger workflow's name,
+  the `workflow_run` trigger, two jobs, their permissions);
 - the inputs and outputs of both actions as the README tables state them;
 - the artifact name `depsound-report` and its contents: `comment.md`,
   `report.json`, `meta.json`, `evidence/` with its `manifest.json`;
@@ -64,16 +64,21 @@ comment, the check and the artifact; the compatibility surface is:
   which branch protection may require by name.
 
 Dependabot PRs and fork PRs carry a read-only `GITHUB_TOKEN` on a plain
-`pull_request` event; that is why the workflow runs on
-`pull_request_target`, and why the model below exists.
+`pull_request` event; that is why the review runs on `workflow_run`, and why
+the model below exists. `pull_request_target` gives the same trust and is
+supported as a single-file alternative, but GitHub blocks it on public
+repositories unless the repository's Actions policy allows it.
 
 ## How it works
 
 ```text
-pull_request_target (base branch's workflow and pins execute, never the PR's copy)
+pull_request          depsound-trigger.yml: no permissions, no work, PR-editable
+  -> workflow_run     depsound.yml (default branch's workflow and pins execute, never the PR's copy)
 |
-|- job review   permissions: contents: read
-|    actions/checkout        the trusted base, credentials not persisted
+|- job review   permissions: contents: read, pull-requests: read
+|    identify PR             open PR whose head is the event's head repo, branch and commit;
+|                            none means skip (a newer head has its own run)
+|    actions/checkout        the default branch with full history (every base), credentials not persisted
 |    fetch PR head           as git objects only, one transient-auth fetch; nothing checked out
 |    download depsound       release asset by version; checksums.txt; attestation or caller sha256
 |    detect                  git diff names WHICH manifests changed; `git show` reads both
@@ -86,6 +91,7 @@ pull_request_target (base branch's workflow and pins execute, never the PR's cop
 |
 |- job post     needs: review   if: always() && result != cancelled
      permissions: pull-requests: write, checks: write, actions: read
+     identify PR             again from the event, never from the artifact
      download-artifact       same run; missing/corrupt report means incomplete, never no-changes
      github-script           neutral per-head check and bounded Bot-authored sticky comment;
                              explicit no-change state replaces older flags; current-head check
@@ -100,11 +106,13 @@ Files:
 - `.github/scripts/download-depsound.sh` verifies the binary for the compute
   action and the read-only release preflight. It extracts but does not execute it.
 - `post/action.yml` and `post/post.cjs` the poster, with Node tests alongside.
-  Input `github-token` only. Only the same-run `pull_request_target` layout is
-  supported; legacy `workflow_run` posting is rejected.
-- `examples/depsound.yml` the file consumers copy, with the security notes
-  in comments. `.github/workflows/depsound.yml` is the same file dogfooding
-  this repository.
+  Input `github-token` only.
+- `post/identity.cjs` resolves the PR from a `pull_request_target` or
+  `workflow_run` event. Both actions call it; nothing else names the PR.
+- `examples/depsound-trigger.yml` and `examples/depsound.yml` the files
+  consumers copy, with the security notes in comments.
+  `.github/workflows/depsound-trigger.yml` and `.github/workflows/depsound.yml`
+  are the same files dogfooding this repository.
 - `.github/dependabot.yml` bumps the `uses:` shas in the workflow, the root
   action and `post/`, monthly with a five-day cooldown.
 
@@ -133,11 +141,16 @@ Files:
   markers. Comments are bounded in UTF-8 bytes and retain the artifact route.
 - A no-change envelope updates the neutral check without creating a PR comment.
   The event head must match the envelope; the current PR head is checked before the comment write.
-- In the same-run layout the PR number comes from the trusted event, never
-  from the artifact.
+- The PR number and head come from the trusted event through
+  `post/identity.cjs`, never from the artifact or the trigger run's output.
+  Under `workflow_run` only an open PR whose head repository and commit match
+  the event qualifies; anything else skips without writing.
 - The check and the comment are independent writes with retries; one
   failing never suppresses the other, and a write that still fails marks the
-  job red so it can be re-run rather than silently dropping the post.
+  job red so it can be re-run. Under `workflow_run` that red job shows only in
+  the Actions tab; the PR sees a missing `depsound` check.
+- Several open PRs sharing one head get an incomplete check and comment each;
+  the review job analyses nothing, since their bases may differ.
 - Text status only. No emoji, no shields badges, no images: an external
   image is an exfil or beacon channel and can be blocked in email, a bad look
   for a supply-chain tool. Email renders `<details>` expanded and has no JS,
@@ -200,7 +213,7 @@ the tag workflow repeats it with a read-only token.
    repository and the proposed branch SHA, then read the comment as a reviewer.
    The pinned dogfood workflow does not exercise an unreleased change.
 6. Interface change (an input, an output, the artifact layout, a permission):
-   update the README tables and `examples/depsound.yml` in the same PR. A
+   update the README tables and the example workflows in the same PR. A
    new permission or trigger is a breaking change.
 7. One concern per PR.
 

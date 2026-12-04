@@ -67,24 +67,50 @@ outputs:
 runs:
   using: composite
   steps:
+    - name: Identify pull request
+      # from the trusted event (pull_request_target, or the workflow_run a
+      # pull_request trigger completed), never from anything the PR supplies
+      id: pr
+      uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+      env:
+        DEPS_IN: ${{ inputs.deps }}
+        DEPSOUND_ACTION_PATH: ${{ github.action_path }}
+      with:
+        github-token: ${{ inputs.github-token }}
+        retries: 3
+        script: |
+          const { resolvePull } = require(`${process.env.DEPSOUND_ACTION_PATH}/post/identity.cjs`);
+          const pull = await resolvePull({ github, context });
+          const override = process.env.DEPS_IN.trim() !== '';
+          // a shared head is reported incomplete by the post job; review nothing
+          const idle = pull.skip || (pull.shared && `open PRs ${pull.shared.join(', ')} share this head`);
+          if (idle) core.notice(`depsound: ${idle}.`);
+          else {
+            core.setOutput('number', String(pull.number));
+            core.setOutput('head-sha', pull.headSha || '');
+            core.setOutput('base-sha', pull.baseSha || '');
+          }
+          core.setOutput('active', String(override || !idle));
+
     - name: Checkout
-      if: ${{ inputs.deps == '' }} # detection needs the tree; an override does not
+      if: ${{ steps.pr.outputs.active == 'true' && inputs.deps == '' }} # detection needs the tree; an override does not
       uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       with:
         fetch-depth: 0 # need base..head history for the merge-base manifest diff
         persist-credentials: false
 
     - name: Fetch PR head (objects only, never checked out)
-      # under pull_request_target the checkout above is the trusted base; a
-      # fork PR's head commits are absent, so fetch them as git objects. detect
-      # reads manifest blobs out of them with `git show`; nothing from the head
-      # is ever checked out onto disk or executed.
-      if: ${{ inputs.deps == '' && github.event.pull_request != null }}
+      # the checkout above is the default branch; fetch-depth 0 also brings
+      # every base branch. A fork PR's head commits are absent, so fetch them
+      # as git objects. detect reads
+      # manifest blobs out of them with `git show`; nothing from the head is
+      # ever checked out onto disk or executed.
+      if: ${{ inputs.deps == '' && steps.pr.outputs.head-sha != '' }}
       shell: bash
       env:
         TOKEN: ${{ inputs.github-token }}
-        PR: ${{ github.event.pull_request.number }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR: ${{ steps.pr.outputs.number }}
+        HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
       run: |
         set -euo pipefail
         if ! git cat-file -e "$HEAD_SHA^{commit}" 2>/dev/null; then
@@ -95,6 +121,7 @@ runs:
         fi
 
     - name: Download and verify depsound
+      if: ${{ steps.pr.outputs.active == 'true' }}
       shell: bash
       env:
         GH_TOKEN: ${{ inputs.github-token }}
@@ -107,12 +134,13 @@ runs:
 
     - name: Detect dependency changes
       id: detect
+      if: ${{ steps.pr.outputs.active == 'true' }}
       shell: bash
       env:
         DEPS_IN: ${{ inputs.deps }}
         MANIFESTS: ${{ inputs.manifests }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        BASE_SHA: ${{ steps.pr.outputs.base-sha }}
+        HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
       run: |
         set -euo pipefail
         list="$RUNNER_TEMP/depsound-deps.txt"
@@ -156,21 +184,22 @@ runs:
 
     - name: Run depsound
       id: run
+      if: ${{ steps.pr.outputs.active == 'true' }}
       shell: bash
       env:
         LIST: ${{ steps.detect.outputs.list-file }}
         CHANGED: ${{ steps.detect.outputs.changed }}
         COOLDOWN: ${{ inputs.cooldown }}
         VERSION: ${{ inputs.depsound-version }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR: ${{ steps.pr.outputs.number }}
+        BASE_SHA: ${{ steps.pr.outputs.base-sha }}
+        HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
       run: |
         set -euo pipefail
         out=$(mktemp -d "$RUNNER_TEMP/depsound-report.XXXXXX")
         echo "report-dir=$out" >> "$GITHUB_OUTPUT"
-        pr=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")
         if [ "$CHANGED" != "true" ] || [ ! -s "$LIST" ]; then
-          jq -n --arg pr "$pr" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
+          jq -n --arg pr "$PR" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
             '{state: "no-changes", pr: $pr, version: $ver, baseSha: $base, headSha: $head,
               title: "depsound: no dependency changes", tripped: false}' > "$out/meta.json"
           echo "tripped=false" >> "$GITHUB_OUTPUT"
@@ -192,7 +221,7 @@ runs:
           *"no signals tripped"*) tripped=false ;;
           *) tripped=true ;;
         esac
-        jq -n --arg pr "$pr" --arg title "$title" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
+        jq -n --arg pr "$PR" --arg title "$title" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
           --argjson tripped "$tripped" \
           '{state: "complete", pr: $pr, title: $title, version: $ver, baseSha: $base, headSha: $head, tripped: $tripped}' \
           > "$out/meta.json"
@@ -211,16 +240,16 @@ runs:
       env:
         REPORT_DIR: ${{ steps.run.outputs.report-dir }}
         VERSION: ${{ inputs.depsound-version }}
-        BASE_SHA: ${{ github.event.pull_request.base.sha }}
-        HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        PR: ${{ steps.pr.outputs.number }}
+        BASE_SHA: ${{ steps.pr.outputs.base-sha }}
+        HEAD_SHA: ${{ steps.pr.outputs.head-sha }}
       run: |
         set -euo pipefail
         out="${REPORT_DIR:-}"
         if [ -z "$out" ]; then
           out=$(mktemp -d "$RUNNER_TEMP/depsound-report.XXXXXX")
         fi
-        pr=$(jq -r '.pull_request.number // empty' "$GITHUB_EVENT_PATH")
-        jq -n --arg pr "$pr" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
+        jq -n --arg pr "$PR" --arg ver "$VERSION" --arg base "$BASE_SHA" --arg head "$HEAD_SHA" \
           '{state: "incomplete", pr: $pr, version: $ver, baseSha: $base, headSha: $head,
             title: "depsound: analysis incomplete"}' > "$out/meta.json"
         echo "report-dir=$out" >> "$GITHUB_OUTPUT"

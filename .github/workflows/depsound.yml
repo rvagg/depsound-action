@@ -1,26 +1,30 @@
-# depsound dogfooding: reviews this repo's own dependency-update PRs. One
-# workflow, two jobs; the copyable template (with the security-model notes)
-# is examples/depsound.yml.
+# depsound dogfooding: reviews this repo's own dependency-update PRs. The
+# copyable templates, with the security-model notes, are
+# examples/depsound.yml and examples/depsound-trigger.yml.
 name: depsound
 on:
-  pull_request_target:
+  workflow_run:
+    workflows: [depsound trigger]
+    types: [completed]
 
 permissions: {} # scopes are granted per job below
 
 concurrency:
-  group: depsound-${{ github.event.pull_request.number }}
+  group: depsound-${{ github.event.workflow_run.head_repository.full_name }}-${{ github.event.workflow_run.head_branch }}
   cancel-in-progress: true
 
 jobs:
   review:
+    if: ${{ github.event.workflow_run.event == 'pull_request' }}
     runs-on: ubuntu-latest
     permissions:
-      contents: read # diff the PR's manifests; this job never sees a write token
+      contents: read      # diff the PR's manifests; this job never sees a write token
+      pull-requests: read # find the PR whose head triggered this run
     steps:
       - uses: rvagg/depsound-action@35bd416b68633433781626a5e69e95d1c96958a1 # v0.5.1
   post:
     needs: review
-    if: ${{ always() && needs.review.result != 'cancelled' }} # a failed review still posts its failure marker
+    if: ${{ always() && needs.review.result != 'cancelled' && github.event.workflow_run.event == 'pull_request' }} # a failed review still posts its failure marker
     runs-on: ubuntu-latest
     permissions:
       pull-requests: write # upsert the sticky comment
